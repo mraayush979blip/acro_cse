@@ -1892,7 +1892,12 @@ export const FacultyDashboard: React.FC<FacultyProps> = ({ user, forceCoordinato
       rawBatches: Batch[];
    }>({ branches: {}, lockedBranches: {}, batches: {}, subjects: {}, faculty: {}, rawBatches: [] });
    const [loadingInit, setLoadingInit] = useState(true);
+   const [initError, setInitError] = useState<string | null>(null);
+   const [initAttempt, setInitAttempt] = useState(0);
    const [loadingStudents, setLoadingStudents] = useState(false);
+   const [studentsError, setStudentsError] = useState<string | null>(null);
+   const [studentsAttempt, setStudentsAttempt] = useState(0);
+   const [loadingHistory, setLoadingHistory] = useState(false);
 
    // Derived state from URL
    const activeTab = forceCoordinatorView ? 'CO-ORDINATOR' :
@@ -2052,17 +2057,22 @@ export const FacultyDashboard: React.FC<FacultyProps> = ({ user, forceCoordinato
 
    // 1. Initialize Data
    useEffect(() => {
+      let cancelled = false;
       const init = async () => {
-         const [myAssignments, coordinators] = await Promise.all([
+        setLoadingInit(true);
+        setInitError(null);
+        try {
+         // All of these are independent — fire them in one parallel round-trip.
+         const [myAssignments, coordinators, allBranches, allSubjects, allFaculty, sysSettings, everyBatch] = await Promise.all([
             db.getAssignments(user.uid),
-            db.getCoordinatorsByFaculty(user.uid)
-         ]);
-         const [allBranches, allSubjects, allFaculty, sysSettings] = await Promise.all([
+            db.getCoordinatorsByFaculty(user.uid),
             db.getBranches(),
             db.getSubjects(),
             db.getFaculty(),
-            db.getSystemSettings().catch(() => ({ studentLoginEnabled: true, slotTimings: DEFAULT_SLOT_TIMINGS, lunchBreak: DEFAULT_LUNCH_BREAK }))
+            db.getSystemSettings().catch(() => ({ studentLoginEnabled: true, slotTimings: DEFAULT_SLOT_TIMINGS, lunchBreak: DEFAULT_LUNCH_BREAK })),
+            db.getBatches()
          ]);
+         if (cancelled) return;
 
          if (sysSettings?.slotTimings && Array.isArray(sysSettings.slotTimings) && sysSettings.slotTimings.length > 0) {
             setSlotTimings(sysSettings.slotTimings);
@@ -2100,48 +2110,78 @@ export const FacultyDashboard: React.FC<FacultyProps> = ({ user, forceCoordinato
             ...filteredCoordinators.map(c => c.branchId)
          ]));
          const batchMap: Record<string, string> = {};
-         const allBatches: Batch[] = [];
-
-         for (const bid of branchIds) {
-            const bts = await db.getBatches(bid);
-            bts.forEach(b => { batchMap[b.id] = b.name; allBatches.push(b); });
-         }
+         const involved = new Set(branchIds);
+         const allBatches: Batch[] = everyBatch.filter(b => involved.has(b.branchId));
+         allBatches.forEach(b => { batchMap[b.id] = b.name; });
 
          setMetaData({ branches: branchMap, lockedBranches: lockedMap, batches: batchMap, subjects: subjectMap, faculty: facultyMap, rawBatches: allBatches });
          setAssignments(filteredAssignments);
          const coordIds = filteredCoordinators.map(c => c.branchId);
          setCoordinatorBranchIds(coordIds);
          if (coordIds.length > 0) setCoordinatorBranchId(coordIds[0]); // Default to first coordinator branch
-         setLoadingInit(false);
          refreshPendingOverwrites();
+        } catch (e: any) {
+         console.error('Faculty init failed', e);
+         if (!cancelled) setInitError(e?.message || 'Could not load your classes. Check your connection and try again.');
+        } finally {
+         if (!cancelled) setLoadingInit(false);
+        }
       };
       init();
-   }, [user.uid]);
+      return () => { cancelled = true; };
+   }, [user.uid, initAttempt]);
 
    // 2. Load Branch Students & Attendance Data
    useEffect(() => {
       if (selBranchId && selSubjectId) {
+         let cancelled = false;
          const load = async () => {
             setLoadingStudents(true);
+            setLoadingHistory(true);
+            setStudentsError(null);
+            setAllClassRecords([]);
+            const today = new Date().toISOString().split('T')[0];
             try {
-               // Fetch ALL students for the branch, we filter in UI based on selectedMarkingBatches
-               const data: User[] = await db.getStudents(selBranchId);
+               // Phase 1 (fast): the student roster + only TODAY's records for this subject.
+               // That is all the marking list needs, so it renders within one small round-trip.
+               const [data, todayRecords] = await Promise.all([
+                  db.getStudents(selBranchId),
+                  db.getAttendance(selBranchId, 'ALL', selSubjectId, today)
+               ]);
+               // Ignore stale responses if the teacher switched class meanwhile
+               if (cancelled) return;
 
                // Deduplicate
                const unique: User[] = Array.from(new Map(data.map(s => [s.uid, s])).values());
                // Sort numerically by Sr No
                setAllBranchStudents(unique.sort((a, b) => (a.studentData?.rollNo || '').localeCompare(b.studentData?.rollNo || '', undefined, { numeric: true })));
-
-               // Load Attendance
-               // For 'ALL' batches context, we fetch everything for this subject/branch
-               setAllClassRecords(await db.getAttendance(selBranchId, 'ALL', selSubjectId));
+               setAllClassRecords(todayRecords);
+            } catch (e: any) {
+               console.error('Failed to load class data', e);
+               if (!cancelled) {
+                  setStudentsError(e?.message || 'Could not load class data. Check your connection and try again.');
+                  setLoadingHistory(false);
+               }
+               return;
             } finally {
-               setLoadingStudents(false);
+               if (!cancelled) setLoadingStudents(false);
+            }
+
+            // Phase 2 (background): full history for stats, past dates, history tab & export.
+            try {
+               const records = await db.getAttendance(selBranchId, 'ALL', selSubjectId);
+               if (!cancelled) setAllClassRecords(records);
+            } catch (e: any) {
+               console.error('Failed to load attendance history', e);
+               if (!cancelled) setStudentsError('Past attendance could not be loaded. Today\'s list is ready; tap Retry for history.');
+            } finally {
+               if (!cancelled) setLoadingHistory(false);
             }
          };
          load();
+         return () => { cancelled = true; };
       }
-   }, [selBranchId, selSubjectId]);
+   }, [selBranchId, selSubjectId, studentsAttempt]);
 
    // 2.1 Load Marks Data
    useEffect(() => {
@@ -2206,6 +2246,10 @@ export const FacultyDashboard: React.FC<FacultyProps> = ({ user, forceCoordinato
    const prevContextRef = React.useRef<{ date: string, branchId: string, subjectId: string, batchIds: string }>({
       date: '', branchId: '', subjectId: '', batchIds: ''
    });
+   // Signature of the DB records the current status was synced from. Lets us skip
+   // re-syncing (and wiping the teacher's unsaved taps) when allClassRecords is
+   // replaced by the background history load but the relevant records are identical.
+   const syncedRecordsSigRef = React.useRef<string>('');
 
    useEffect(() => {
       // Identify students currently visible
@@ -2231,6 +2275,13 @@ export const FacultyDashboard: React.FC<FacultyProps> = ({ user, forceCoordinato
          currentContext.batchIds !== prevContextRef.current.batchIds;
 
       const newStatus: Record<string, boolean> = {};
+
+      const recordsSig = existingRecords.map(r => `${r.id}:${r.isPresent ? 1 : 0}`).sort().join('|')
+         + '#' + visible.map(s => s.uid).join(',');
+      if (!contextChanged && recordsSig === syncedRecordsSigRef.current) {
+         return; // Nothing relevant changed — keep the teacher's current marks.
+      }
+      syncedRecordsSigRef.current = recordsSig;
 
       if (existingRecords.length > 0) {
          // Found existing records in DB - Sync UI with DB (Edit Mode)
@@ -3666,6 +3717,22 @@ export const FacultyDashboard: React.FC<FacultyProps> = ({ user, forceCoordinato
       );
    }
 
+   if (initError && !loadingInit) {
+      return (
+         <div className="p-6 flex flex-col items-center justify-center text-center gap-3 min-h-[50vh]">
+            <AlertTriangle className="h-10 w-10 text-amber-500" />
+            <p className="font-semibold text-slate-800">Couldn't load your dashboard</p>
+            <p className="text-sm text-slate-500 max-w-sm">{initError}</p>
+            <button
+               onClick={() => setInitAttempt(n => n + 1)}
+               className="mt-2 px-4 py-2 rounded-lg bg-indigo-600 text-white text-sm font-medium hover:bg-indigo-700"
+            >
+               Retry
+            </button>
+         </div>
+      );
+   }
+
    if (loadingInit) {
       return (
          <div className="space-y-6 pb-20 p-4">
@@ -4171,6 +4238,22 @@ export const FacultyDashboard: React.FC<FacultyProps> = ({ user, forceCoordinato
                                  </div>
                               </div>
                            </div>
+                        </div>
+                     )}
+
+                     {loadingHistory && !loadingStudents && !studentsError && (
+                        <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-indigo-50 border border-indigo-100 text-indigo-700 text-xs font-medium">
+                           <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                           {attendanceDate === new Date().toISOString().split('T')[0]
+                              ? 'Syncing past records in background — you can mark today now.'
+                              : 'Loading past records for this date…'}
+                        </div>
+                     )}
+
+                     {studentsError && !loadingStudents && (
+                        <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-sm">
+                           <span className="flex items-center gap-2"><AlertTriangle className="h-4 w-4 shrink-0" />{studentsError}</span>
+                           <button onClick={() => setStudentsAttempt(n => n + 1)} className="px-3 py-1 rounded-lg bg-amber-600 text-white text-xs font-semibold shrink-0">Retry</button>
                         </div>
                      )}
 

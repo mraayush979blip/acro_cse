@@ -134,7 +134,11 @@ class SupabaseService implements IDataService {
           msg.includes('network') ||
           msg.includes('timed out') ||
           msg.includes('timeout') ||
-          err?.name === 'TypeError';
+          msg.includes('abort') ||
+          msg.includes('load failed') ||
+          err?.name === 'TypeError' ||
+          err?.name === 'AbortError' ||
+          err?.name === 'TimeoutError';
         
         // Don't retry credential errors (like wrong password or user not found)
         const isAuthCredentialError =
@@ -162,7 +166,8 @@ class SupabaseService implements IDataService {
 
     // 2. Session Storage Check (only for meta-data to keep it fast across refreshes)
     const yearPrefix = getYearMode();
-    const isMeta = key.startsWith('meta_');
+    // Rosters change rarely and are small — persist them so reopening the app is instant.
+    const isMeta = key.startsWith('meta_') || key.startsWith('students_');
     if (isMeta) {
       const stored = sessionStorage.getItem(`acro_cache_${yearPrefix}_${key}`);
       if (stored) {
@@ -1596,22 +1601,13 @@ class SupabaseService implements IDataService {
   }
 
   // --- Attendance ---
-  async getAttendance(branchId: string, batchId: string, subjectId: string, date?: string): Promise<AttendanceRecord[]> {
-    let allData: any[] = [];
-    let page = 0;
-    const pageSize = 1000;
-    while (true) {
-      let q = supabase.from('attendance').select('*').eq('branch_id', branchId).eq('subject_id', subjectId);
-      if (batchId !== 'ALL') q = q.eq('batch_id', batchId);
-      if (date) q = q.eq('date', date);
-      q = q.range(page * pageSize, (page + 1) * pageSize - 1);
-      const { data, error } = await q;
-      if (error) throw error;
-      allData = allData.concat(data);
-      if (!data || data.length < pageSize) break;
-      page++;
-    }
-    return allData.map(r => ({
+  private static readonly ATT_COLS = 'id,date,student_id,subject_id,branch_id,batch_id,is_present,marked_by,timestamp,lecture_slot,reason';
+  private static readonly ATT_PAGE_SIZE = 1000;
+  private static readonly ATT_PAGE_CONCURRENCY = 4;
+  private static readonly ATT_PAGE_TIMEOUT_MS = 20000;
+
+  private _mapAttendance(r: any): AttendanceRecord {
+    return {
       id: r.id,
       date: r.date,
       studentId: r.student_id,
@@ -1623,36 +1619,99 @@ class SupabaseService implements IDataService {
       timestamp: Number(r.timestamp),
       lectureSlot: r.lecture_slot,
       reason: r.reason
-    }));
+    };
+  }
+
+  /**
+   * Fetch every attendance row matching `applyFilters`.
+   * - Only the needed columns are selected (smaller payload on mobile data).
+   * - Rows are ordered by id so offset pagination is stable (without ORDER BY,
+   *   Postgres may return duplicated/missing rows across pages).
+   * - The first page also returns the total count, so the remaining pages are
+   *   fetched in parallel instead of one-after-another.
+   * - Each page has its own abort timeout + retry, so a stalled 4G request can
+   *   never hang the UI forever.
+   */
+  private async _fetchAllAttendance(applyFilters: (q: any) => any): Promise<AttendanceRecord[]> {
+    const pageSize = SupabaseService.ATT_PAGE_SIZE;
+
+    const fetchPage = (page: number, withCount = false) => this._withRetry(async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), SupabaseService.ATT_PAGE_TIMEOUT_MS);
+      try {
+        let q: any = supabase
+          .from('attendance')
+          .select(SupabaseService.ATT_COLS, withCount ? { count: 'exact' } : undefined);
+        q = applyFilters(q)
+          .order('id', { ascending: true })
+          .range(page * pageSize, (page + 1) * pageSize - 1)
+          .abortSignal(controller.signal);
+        const { data, error, count } = await q;
+        if (error) throw error;
+        return { rows: (data || []) as any[], count: (count ?? null) as number | null };
+      } finally {
+        clearTimeout(timer);
+      }
+    });
+
+    const first = await fetchPage(0, true);
+    let rows = first.rows;
+
+    if (first.count !== null && first.count > pageSize) {
+      const totalPages = Math.ceil(first.count / pageSize);
+      const pages = Array.from({ length: totalPages - 1 }, (_, i) => i + 1);
+      const concurrency = SupabaseService.ATT_PAGE_CONCURRENCY;
+      for (let i = 0; i < pages.length; i += concurrency) {
+        const chunk = await Promise.all(pages.slice(i, i + concurrency).map(p => fetchPage(p)));
+        for (const c of chunk) rows = rows.concat(c.rows);
+      }
+      // A row inserted mid-fetch could push one extra page; pick up any tail.
+      let page = totalPages;
+      let last = rows.length;
+      while (last >= page * pageSize) {
+        const extra = await fetchPage(page);
+        rows = rows.concat(extra.rows);
+        if (extra.rows.length < pageSize) break;
+        page++;
+        last = rows.length;
+      }
+    } else if (first.count === null && rows.length === pageSize) {
+      // Count unavailable: fall back to sequential paging.
+      let page = 1;
+      while (true) {
+        const next = await fetchPage(page);
+        rows = rows.concat(next.rows);
+        if (next.rows.length < pageSize) break;
+        page++;
+      }
+    }
+
+    // De-duplicate in case concurrent writes shifted page boundaries.
+    const seen = new Set<string>();
+    const out: AttendanceRecord[] = [];
+    for (const r of rows) {
+      if (seen.has(r.id)) continue;
+      seen.add(r.id);
+      out.push(this._mapAttendance(r));
+    }
+    return out;
+  }
+
+  async getAttendance(branchId: string, batchId: string, subjectId: string, date?: string): Promise<AttendanceRecord[]> {
+    return this._fetchAllAttendance(q => {
+      q = q.eq('branch_id', branchId).eq('subject_id', subjectId);
+      if (batchId !== 'ALL') q = q.eq('batch_id', batchId);
+      if (date) q = q.eq('date', date);
+      return q;
+    });
   }
 
   async getBranchAttendance(branchId: string, date?: string): Promise<AttendanceRecord[]> {
-    let allData: any[] = [];
-    let page = 0;
-    const pageSize = 1000;
-    while (true) {
-      let q = supabase.from('attendance').select('*').eq('branch_id', branchId);
+    return this._fetchAllAttendance(q => {
+      q = q.eq('branch_id', branchId);
       if (date) q = q.eq('date', date);
-      q = q.range(page * pageSize, (page + 1) * pageSize - 1);
-      const { data, error } = await q;
-      if (error) throw error;
-      allData = allData.concat(data);
-      if (!data || data.length < pageSize) break;
-      page++;
-    }
-    return allData.map(r => ({
-      id: r.id,
-      date: r.date,
-      studentId: r.student_id,
-      subjectId: r.subject_id,
-      branchId: r.branch_id,
-      batchId: r.batch_id,
-      isPresent: r.is_present,
-      markedBy: r.marked_by,
-      timestamp: Number(r.timestamp),
-      lectureSlot: r.lecture_slot,
-      reason: r.reason
-    }));
+      return q;
+    });
   }
 
   async logAudit(action: string, metadata: any): Promise<void> {
@@ -1772,57 +1831,11 @@ class SupabaseService implements IDataService {
   }
 
   async getDateAttendance(date: string): Promise<AttendanceRecord[]> {
-    let allData: any[] = [];
-    let page = 0;
-    const pageSize = 1000;
-    while (true) {
-      const { data, error } = await supabase.from('attendance').select('*').eq('date', date)
-        .range(page * pageSize, (page + 1) * pageSize - 1);
-      if (error) throw error;
-      allData = allData.concat(data);
-      if (!data || data.length < pageSize) break;
-      page++;
-    }
-    return allData.map(r => ({
-      id: r.id,
-      date: r.date,
-      studentId: r.student_id,
-      subjectId: r.subject_id,
-      branchId: r.branch_id,
-      batchId: r.batch_id,
-      isPresent: r.is_present,
-      markedBy: r.marked_by,
-      timestamp: Number(r.timestamp),
-      lectureSlot: r.lecture_slot,
-      reason: r.reason
-    }));
+    return this._fetchAllAttendance(q => q.eq('date', date));
   }
 
   async getStudentAttendance(studentId: string): Promise<AttendanceRecord[]> {
-    let allData: any[] = [];
-    let page = 0;
-    const pageSize = 1000;
-    while (true) {
-      const { data, error } = await supabase.from('attendance').select('*').eq('student_id', studentId)
-        .range(page * pageSize, (page + 1) * pageSize - 1);
-      if (error) throw error;
-      allData = allData.concat(data);
-      if (!data || data.length < pageSize) break;
-      page++;
-    }
-    return allData.map(r => ({
-      id: r.id,
-      date: r.date,
-      studentId: r.student_id,
-      subjectId: r.subject_id,
-      branchId: r.branch_id,
-      batchId: r.batch_id,
-      isPresent: r.is_present,
-      markedBy: r.marked_by,
-      timestamp: Number(r.timestamp),
-      lectureSlot: r.lecture_slot,
-      reason: r.reason
-    }));
+    return this._fetchAllAttendance(q => q.eq('student_id', studentId));
   }
 
   async saveAttendance(records: AttendanceRecord[]): Promise<void> {
