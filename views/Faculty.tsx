@@ -12,7 +12,7 @@ import {
 import { useNavigate, useLocation, Routes, Route, Navigate, useParams } from 'react-router-dom';
 import { Skeleton, SkeletonRow, SkeletonCard } from '../components/Skeleton';
 import { OverwriteShiftModal } from '../components/OverwriteShiftModal';
-import { DEFAULT_SLOT_TIMINGS, DEFAULT_LUNCH_BREAK } from '../constants';
+import { DEFAULT_SLOT_TIMINGS, DEFAULT_LUNCH_BREAK, isExtraLectureSubject } from '../constants';
 import { SlotTiming, LunchBreakConfig } from '../types';
 
 interface FacultyProps { user: User; forceCoordinatorView?: boolean; }
@@ -2091,7 +2091,10 @@ export const FacultyDashboard: React.FC<FacultyProps> = ({ user, forceCoordinato
          // Apply new visibility filters
          const filteredAssignments = myAssignments.filter(a => {
             const b = allBranches.find(br => br.id === a.branchId);
-            return !(b?.hide_from_teacher_student);
+            if (b?.hide_from_teacher_student) return false;
+            // Extra Lectures are coordinator-only — never a teaching subject card.
+            const subj = allSubjects.find(sb => sb.id === a.subjectId);
+            return !isExtraLectureSubject(subj ?? { id: a.subjectId });
          });
          
          const filteredCoordinators = coordinators.filter(c => {
@@ -3420,12 +3423,12 @@ export const FacultyDashboard: React.FC<FacultyProps> = ({ user, forceCoordinato
                      <button
                         key={idx}
                         onClick={() => setSelection(selBranchId, subjId)}
-                        className="w-full sm:w-[calc(50%-0.5rem)] md:w-[calc(33.333%-0.67rem)] max-w-xs flex flex-col items-start p-4 bg-white rounded-2xl border border-slate-200 shadow-sm hover:shadow-md hover:border-indigo-300 hover:ring-2 hover:ring-indigo-100 transition-all text-left group"
+                        className="w-full sm:w-[calc(50%-0.5rem)] md:w-[calc(33.333%-0.67rem)] max-w-xs flex flex-col min-w-0 overflow-hidden items-start p-4 bg-white rounded-2xl border border-slate-200 shadow-sm hover:shadow-md hover:border-indigo-300 hover:ring-2 hover:ring-indigo-100 transition-all text-left group"
                      >
                         <div className="inline-flex items-center gap-1.5 px-2 py-0.5 bg-slate-100 text-slate-500 rounded-lg text-[9px] font-black uppercase tracking-widest mb-2 group-hover:bg-indigo-50 group-hover:text-indigo-600 transition-colors">
                            {subject?.code || 'SUB'} • {subject?.type === 'lab' ? 'LAB' : 'THEORY'}
                         </div>
-                        <h4 className="font-black text-slate-800 leading-tight mb-1 group-hover:text-indigo-900 line-clamp-2">
+                        <h4 className="w-full min-w-0 font-black text-slate-800 leading-tight mb-1 group-hover:text-indigo-900 line-clamp-2 break-words [overflow-wrap:anywhere]">
                            {subject?.name || 'Unknown Subject'}
                         </h4>
                      </button>

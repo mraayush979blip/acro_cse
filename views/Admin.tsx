@@ -6,7 +6,7 @@ import { Branch, Batch, User, Subject, FacultyAssignment, AttendanceRecord, Coor
 import { Card, Button, Input, Select, Modal, FileUploader, ExportProgressModal } from '../components/UI';
 import { Plus, Trash2, ChevronRight, Users, BookOpen, Database, Key, ArrowLeft, CheckCircle2, XCircle, Trash, Eye, EyeOff, Layers, Edit2, Calendar, Smartphone, Filter, AlertCircle, AlertTriangle, Trophy, Settings, GripVertical, FileDown, Loader2, Activity, RefreshCw, MoreVertical, Archive, Download, Clock, Zap, Copy, Check, Grid, List, Search, Sparkles } from 'lucide-react';
 import { useNavigate, useLocation, Routes, Route, Navigate, useParams } from 'react-router-dom';
-import { DEFAULT_SLOT_TIMINGS, DEFAULT_LUNCH_BREAK } from '../constants';
+import { DEFAULT_SLOT_TIMINGS, DEFAULT_LUNCH_BREAK, isExtraLectureSubject } from '../constants';
 
 const SystemManagement: React.FC = () => {
   const [activeSubTab, setActiveSubTab] = useState<'config' | 'audit'>('config');
@@ -3167,7 +3167,7 @@ const FacultyManagement: React.FC = () => {
                       <Select label="Subject" value={assignForm.subjectId} onChange={e => {
                         const subj = subjects.find(s => s.id === e.target.value);
                         setAssignForm({ ...assignForm, subjectId: e.target.value, batchId: (subj?.type !== 'lab') ? 'ALL' : '' });
-                      }} className="mb-0 bg-white">{[<option key="def" value="">Select</option>, ...subjects.map(s => <option key={s.id} value={s.id}>{s.name} ({s.code}) - {s.type || 'theory'}</option>)]}</Select>
+                      }} className="mb-0 bg-white">{[<option key="def" value="">Select</option>, ...subjects.filter(s => !isExtraLectureSubject(s)).map(s => <option key={s.id} value={s.id}>{s.name} ({s.code}) - {s.type || 'theory'}</option>)]}</Select>
                       {subjects.find(s => s.id === assignForm.subjectId)?.type === 'lab' && (
                         <Select label="Batch" value={assignForm.batchId} onChange={e => setAssignForm({ ...assignForm, batchId: e.target.value })} disabled={!assignForm.branchId} className="mb-0 bg-white">{[<option key="def" value="">Select Batch</option>, ...batches.map(b => <option key={b.id} value={b.id}>{b.name}</option>)]}</Select>
                       )}

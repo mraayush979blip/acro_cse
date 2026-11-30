@@ -111,3 +111,15 @@ export const DEFAULT_LUNCH_BREAK: import('./types').LunchBreakConfig = {
   label: 'Lunch Break'
 };
 
+
+/**
+ * The coordinator-only "Extra Lectures" subject (events/activities/duty).
+ * It is marked from the Coordinator view and must never appear as a regular
+ * teaching subject on a faculty dashboard or in the assignment dropdown.
+ */
+export const isExtraLectureSubject = (s?: { id?: string; code?: string; name?: string } | null): boolean => {
+  if (!s) return false;
+  return s.id === 'sub_extra'
+    || (s.code || '').trim().toUpperCase() === 'EXTRA'
+    || /^\s*extra\s+lectures?\b/i.test(s.name || '');
+};
