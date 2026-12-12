@@ -3,7 +3,7 @@ import { db } from '../services/db';
 import { User, SystemSettings } from '../types';
 import { Button, Card, Input, AcropolisLogo, Select, AboutDeveloperModal } from '../components/UI';
 import { Lock, Mail, Eye, EyeOff, Users, ArrowLeft, GraduationCap, BookOpen, Layers } from 'lucide-react';
-import { getYearMode, setYearMode, YearMode, isYearConfigured, getYearUnavailableMessage } from '../services/supabase';
+import { getYearDisplayName, getYearMode, setYearMode, YearMode, isYearConfigured, getYearUnavailableMessage } from '../services/supabase';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useNavigate } from 'react-router-dom';
 

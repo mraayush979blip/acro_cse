@@ -29,6 +29,9 @@ export default defineConfig(({ mode }) => {
           skipWaiting: true,
           clientsClaim: true,
           navigateFallbackDenylist: [/^\/api/, /supabase\.co/, /\/auth\//, /\/rest\//],
+          // Only real app routes get the offline app shell; any other path goes to
+          // the server, which answers with 404.html.
+          navigateFallbackAllowlist: [/^\/$/, /^\/(login|admin|faculty|coordinator|student|developer|report-bug)(\/|$)/],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

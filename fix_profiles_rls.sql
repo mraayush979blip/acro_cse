@@ -1,3 +1,4 @@
+-- IMPORTANT: this file contains older, weaker rules. After running it, always run security_fix.sql.
 -- Drop the recursive policies on profiles
 DROP POLICY IF EXISTS "Users can update their own profile or admins can update all" ON public.profiles;
 DROP POLICY IF EXISTS "Only Admins can insert/delete profiles" ON public.profiles;

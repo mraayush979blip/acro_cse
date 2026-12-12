@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useMemo } from 'react';
-import ExcelJS from 'exceljs';
+import { loadExcelJS } from '../services/excelLoader';
 import { db } from '../services/db';
 import { supabase } from '../services/supabase';
 import { Branch, Batch, User, Subject, FacultyAssignment, AttendanceRecord, CoordinatorAssignment, Mark, SystemSettings, MidSemType, SlotTiming, LunchBreakConfig } from '../types';
@@ -7,6 +7,18 @@ import { Card, Button, Input, Select, Modal, FileUploader, ExportProgressModal }
 import { Plus, Trash2, ChevronRight, Users, BookOpen, Database, Key, ArrowLeft, CheckCircle2, XCircle, Trash, Eye, EyeOff, Layers, Edit2, Calendar, Smartphone, Filter, AlertCircle, AlertTriangle, Trophy, Settings, GripVertical, FileDown, Loader2, Activity, RefreshCw, MoreVertical, Archive, Download, Clock, Zap, Copy, Check, Grid, List, Search, Sparkles } from 'lucide-react';
 import { useNavigate, useLocation, Routes, Route, Navigate, useParams } from 'react-router-dom';
 import { DEFAULT_SLOT_TIMINGS, DEFAULT_LUNCH_BREAK, isExtraLectureSubject } from '../constants';
+
+/** Random password without look-alike characters (0/O, 1/l/I). */
+const generatePassword = (length = 12): string => {
+  const chars = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const max = 256 - (256 % chars.length);
+  let out = '';
+  while (out.length < length) {
+    const [n] = crypto.getRandomValues(new Uint8Array(1));
+    if (n < max) out += chars[n % chars.length];
+  }
+  return out;
+};
 
 const SystemManagement: React.FC = () => {
   const [activeSubTab, setActiveSubTab] = useState<'config' | 'audit'>('config');
@@ -2227,7 +2239,7 @@ const FacultyManagement: React.FC = () => {
 
       const startIdx = hasHeader ? 1 : 0;
       const dataRows = parsedRows.slice(startIdx);
-      const parsed: { data: Partial<User>, password?: string }[] = [];
+      const parsed: { data: Partial<User>, password: string }[] = [];
 
       for (const parts of dataRows) {
         if (!parts || parts.length === 0) continue;
@@ -2235,13 +2247,13 @@ const FacultyManagement: React.FC = () => {
         let serialNo = '';
         let name = '';
         let email = '';
-        let password = 'password123';
+        let password = '';
 
         if (colEmail !== -1) {
           email = parts[colEmail] || '';
           name = colName !== -1 ? (parts[colName] || '') : '';
           serialNo = colSerial !== -1 ? (parts[colSerial] || '') : '';
-          password = colPassword !== -1 && parts[colPassword] ? parts[colPassword] : 'password123';
+          password = colPassword !== -1 ? (parts[colPassword] || '') : '';
         } else {
           // Dynamic inference based on row content: find column with '@'
           const emailIdx = parts.findIndex(p => p.includes('@'));
@@ -2264,7 +2276,7 @@ const FacultyManagement: React.FC = () => {
             serialNo = parts[0] || '';
             name = parts[1] || '';
             email = parts[2] || '';
-            password = parts[3] || 'password123';
+            password = parts[3] || '';
           }
         }
 
@@ -2279,7 +2291,8 @@ const FacultyManagement: React.FC = () => {
               email,
               facultyData: { serialNo }
             },
-            password
+            // No shared default password: everyone without one gets their own random one.
+            password: password.trim() || generatePassword()
           });
         }
       }
@@ -2290,8 +2303,28 @@ const FacultyManagement: React.FC = () => {
         return;
       }
 
-      const result = await db.importFaculty(parsed);
-      alert(`Faculty Import Done:\n✅ Success: ${result.success}\n❌ Failed: ${result.failed}${result.errors.length > 0 ? '\n\nErrors:\n' + result.errors.slice(0, 5).join('\n') : ''}`);
+      let result: Awaited<ReturnType<typeof db.importFaculty>>;
+      try {
+        result = await db.importFaculty(parsed);
+      } catch (err: any) {
+        alert("Faculty import failed: " + err.message);
+        setIsImportingFaculty(false);
+        return;
+      }
+      // Hand the admin the logins that were just created; they cannot be looked up later.
+      // (Before security_fix.sql the database does not report who is new, and sets every password.)
+      const logins = result.created ? parsed.filter(f => result.created!.includes(f.data.email!)) : parsed;
+      if (logins.length > 0) {
+        const cell = (v: string) => `"${v.replace(/"/g, '""')}"`;
+        const csv = ['Name,Email,Password', ...logins.map(f => [f.data.displayName!, f.data.email!, f.password].map(cell).join(','))].join('\n');
+        const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = 'new_faculty_logins.csv';
+        link.click();
+        URL.revokeObjectURL(url);
+      }
+      alert(`Faculty Import Done:\n✅ Success: ${result.success}\n❌ Failed: ${result.failed}${result.errors.length > 0 ? '\n\nErrors:\n' + result.errors.slice(0, 5).join('\n') : ''}${logins.length > 0 ? '\n\nLogins for new teachers were downloaded as new_faculty_logins.csv. Share each one privately, then delete the file.' : ''}`);
       await loadData();
       setIsImportingFaculty(false);
     };
@@ -2426,14 +2459,16 @@ const FacultyManagement: React.FC = () => {
     e.preventDefault();
     if (!window.confirm("Are you sure you want to add this faculty member?")) return;
     try {
-      await db.createFaculty({
+      const status = await db.createFaculty({
         displayName: newFac.name,
         email: newFac.email,
         facultyData: { serialNo: newFac.serialNo }
       }, newFac.password);
       setNewFac({ name: '', email: '', password: '', serialNo: '' });
       setFaculty(await db.getFaculty());
-      alert("Faculty added.");
+      alert(status === 'existing'
+        ? "This teacher already has an account. Name and S.No were updated, but the password was NOT changed. Use the key icon to reset it."
+        : "Faculty added.");
     } catch (e: any) {
       alert(e.message);
     }
@@ -2809,15 +2844,15 @@ const FacultyManagement: React.FC = () => {
               <form onSubmit={handleAddFaculty} className="mb-4 grid grid-cols-1 md:grid-cols-5 gap-2 bg-slate-50 p-4">
                 <Input label="S.No" value={newFac.serialNo} onChange={e => setNewFac({ ...newFac, serialNo: e.target.value })} className="mb-0 text-slate-900 bg-white" placeholder="Serial No" />
                 <Input label="Name" required value={newFac.name} onChange={e => setNewFac({ ...newFac, name: e.target.value })} className="mb-0 text-slate-900 bg-white" />
-                <Input label="Email" required value={newFac.email} onChange={e => setNewFac({ ...newFac, email: e.target.value })} className="mb-0 text-slate-900 bg-white" />
-                <Input label="Password" required value={newFac.password} onChange={e => setNewFac({ ...newFac, password: e.target.value })} className="mb-0 text-slate-900 bg-white" />
+                <Input label="Email" type="email" required value={newFac.email} onChange={e => setNewFac({ ...newFac, email: e.target.value })} className="mb-0 text-slate-900 bg-white" />
+                <Input label="Password" required minLength={8} placeholder="Min 8 characters" value={newFac.password} onChange={e => setNewFac({ ...newFac, password: e.target.value })} className="mb-0 text-slate-900 bg-white" />
                 <div className="flex items-end gap-2">
                   <Button type="submit" className="flex-1">Add</Button>
                   <label className={`cursor-pointer flex items-center gap-1 px-3 py-2 rounded border border-dashed border-indigo-400 text-indigo-600 text-xs font-bold hover:bg-indigo-50 transition-all whitespace-nowrap ${isImportingFaculty ? 'opacity-50 pointer-events-none' : ''}`}>
                     {isImportingFaculty ? '⏳...' : '📥 CSV'}
                     <input type="file" accept=".csv" className="hidden" onChange={handleImportFacultyCSV} disabled={isImportingFaculty} />
                   </label>
-                  <a href="data:text/csv;charset=utf-8,S.No%2CName%2CEmail%2CPassword%0A1%2CDr.%20John%2Cjohn%40college.in%2Cpassword123" download="faculty_template.csv" className="flex items-center gap-1 px-3 py-2 rounded border border-dashed border-slate-300 text-slate-500 text-xs font-bold hover:bg-slate-100 transition-all">📄</a>
+                  <a href="data:text/csv;charset=utf-8,S.No%2CName%2CEmail%2CPassword%0A1%2CDr.%20John%2Cjohn%40college.in%2C" download="faculty_template.csv" className="flex items-center gap-1 px-3 py-2 rounded border border-dashed border-slate-300 text-slate-500 text-xs font-bold hover:bg-slate-100 transition-all">📄</a>
                 </div>
               </form>
               {/* Mobile faculty cards */}
@@ -3833,7 +3868,7 @@ const ReportManagement: React.FC = () => {
       setStatus('Applying Excel styling...');
       await new Promise(r => setTimeout(r, 10));
 
-      const workbook = new ExcelJS.Workbook();
+      const workbook = new (await loadExcelJS()).Workbook();
       const sheet = workbook.addWorksheet('Attendance Report');
 
       // Add data
@@ -4181,7 +4216,7 @@ const ReportManagement: React.FC = () => {
                               const tableData = data.map(row => Object.values(row));
                               const finalAOA = [...headerAOA, tableHeaders, ...tableData];
 
-                              const workbook = new ExcelJS.Workbook();
+                              const workbook = new (await loadExcelJS()).Workbook();
                               const sheet = workbook.addWorksheet('MST Marks Summary');
 
                               sheet.addRows(finalAOA);

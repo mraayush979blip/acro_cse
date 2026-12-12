@@ -96,15 +96,29 @@ window.addEventListener('beforeinstallprompt', function (e) {
     var recovery = document.getElementById('mount-recovery');
     var splash = document.getElementById('initial-splash');
 
+    // Buttons are wired here because the CSP (script-src 'self') blocks inline onclick.
+    var forceBtn = document.getElementById('recovery-force-update');
+    var waitBtn = document.getElementById('recovery-wait');
+    if (forceBtn) forceBtn.addEventListener('click', forceAppUpdate);
+    if (waitBtn) waitBtn.addEventListener('click', function () {
+      if (recovery) recovery.style.display = 'none';
+    });
+
+    // #root starts with hidden SEO markup, so "mounted" means React replaced it,
+    // not that #root is non-empty.
+    function isMounted() {
+      return root && !root.querySelector('main[aria-hidden="true"]') && root.innerHTML !== '';
+    }
+
     var timeoutId = setTimeout(function () {
-      if (root && root.innerHTML === '') {
+      if (!isMounted()) {
         if (recovery) recovery.style.display = 'flex';
       }
     }, checkDelay);
 
     if (root) {
       var observer = new MutationObserver(function () {
-        if (root.innerHTML !== '') {
+        if (isMounted()) {
           if (splash) {
             splash.style.opacity = '0';
             setTimeout(function () { splash.remove(); }, 500);

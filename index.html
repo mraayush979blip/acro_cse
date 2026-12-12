@@ -180,11 +180,11 @@
       <h2 style="color: #1e293b; margin-bottom: 12px;">App Loading Issue</h2>
       <p style="color: #64748b; font-size: 14px; margin-bottom: 24px;">The application is taking longer than expected to
         load. This might be due to a stale cache or slow connection.</p>
-      <button onclick="forceAppUpdate()"
+      <button id="recovery-force-update" type="button"
         style="background: #4f46e5; color: white; border: none; padding: 12px 24px; border-radius: 8px; font-weight: bold; cursor: pointer; width: 100%; display: block; margin-bottom: 12px;">
         Force Update & Reload
       </button>
-      <button onclick="document.getElementById('mount-recovery').style.display='none'"
+      <button id="recovery-wait" type="button"
         style="background: transparent; color: #64748b; border: 1px solid #e2e8f0; padding: 8px 16px; border-radius: 8px; font-size: 12px; cursor: pointer;">
         Wait a bit longer
       </button>

@@ -42,13 +42,8 @@
   ],
   "rewrites": [
     {
-      "source": "/api/supabase/:path*",
-      "destination": "https://rgowcovsultizysqwrff.supabase.co/:path*"
-    },
-    {
-      "source": "/((?!api/supabase|.*\\..*$).*)",
+      "source": "/:section(login|admin|faculty|coordinator|student|developer|report-bug)/:path*",
       "destination": "/index.html"
     }
   ]
 }
-

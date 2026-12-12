@@ -2,6 +2,9 @@ import { supabase, authClient, getYearMode, isConfigured } from './supabase';
 import { User, Branch, Batch, Subject, FacultyAssignment, CoordinatorAssignment, AttendanceRecord, UserRole, Notification, MidSemType, Mark, SystemSettings } from "../types";
 import { SEED_BRANCHES, SEED_BATCHES, SEED_SUBJECTS, SEED_USERS, SEED_ASSIGNMENTS, DEFAULT_SLOT_TIMINGS, DEFAULT_LUNCH_BREAK } from "../constants";
 
+/** 'existing' means the person already had a working account, so their password was left alone. */
+export type AccountStatus = 'created' | 'repaired' | 'existing';
+
 // --- Service Interface ---
 interface IDataService {
   login: (email: string, pass: string) => Promise<User>;
@@ -43,8 +46,8 @@ interface IDataService {
   deleteSubject: (id: string) => Promise<void>;
 
   getFaculty: () => Promise<User[]>;
-  createFaculty: (data: Partial<User>, password?: string) => Promise<void>;
-  importFaculty: (facultyList: { data: Partial<User>, password?: string }[]) => Promise<{ success: number, failed: number, errors: string[] }>;
+  createFaculty: (data: Partial<User>, password: string) => Promise<AccountStatus>;
+  importFaculty: (facultyList: { data: Partial<User>, password: string }[]) => Promise<{ success: number, failed: number, errors: string[], created?: string[] }>;
   updateFaculty: (uid: string, data: Partial<User>) => Promise<void>;
   resetFacultyPassword: (uid: string, newPass: string) => Promise<void>;
   getAssignments: (facultyId?: string) => Promise<FacultyAssignment[]>;
@@ -423,11 +426,24 @@ class SupabaseService implements IDataService {
   }
 
   async changePassword(currentPass: string, newPass: string): Promise<void> {
-    // Supabase handles passwords securely via auth.updateUser — no need to store in profiles
+    // Check the current password first, so an unlocked phone is not enough to take over an account.
+    const { data: { session } } = await supabase.auth.getSession();
+    const email = session?.user?.email;
+    if (!email) throw new Error("Your session has expired. Please log in again.");
+    const { error: checkError } = await authClient.auth.signInWithPassword({ email, password: currentPass });
+    if (checkError) {
+      throw new Error(checkError.message?.toLowerCase().includes('invalid login credentials')
+        ? "Current password is incorrect."
+        : checkError.message);
+    }
+    await authClient.auth.signOut({ scope: 'local' });
+
     const { error } = await supabase.auth.updateUser({
       password: newPass
     });
     if (error) throw error;
+    // Log out every other device that was using the old password.
+    await supabase.auth.signOut({ scope: 'others' });
   }
 
   // --- Hierarchy ---
@@ -528,6 +544,7 @@ class SupabaseService implements IDataService {
 
   async updateStudent(uid: string, data: Partial<User>): Promise<void> {
     const mobileNo = data.studentData?.mobileNo;
+    const { data: before } = await supabase.from('profiles').select('mobile_no').eq('id', uid).maybeSingle();
     const { error } = await supabase.from('profiles').update({
       display_name: data.displayName,
       enrollment_id: data.studentData?.enrollmentId,
@@ -544,16 +561,52 @@ class SupabaseService implements IDataService {
     }
 
     this._invalidate('students_*');
-    if (mobileNo) {
-      try {
-        await supabase.rpc('admin_reset_password', {
-          target_user_id: uid,
-          new_password: mobileNo
-        });
-      } catch (e) {
-        console.error("Failed to sync password:", e);
-      }
+    // The mobile number is the student's initial password: re-sync it only when it actually
+    // changed, otherwise every edit would undo a password the student has chosen.
+    if (mobileNo && before && mobileNo !== before.mobile_no) {
+      const { error: pwError } = await supabase.rpc('admin_reset_password', {
+        target_user_id: uid,
+        new_password: mobileNo
+      });
+      if (pwError) console.error("Failed to sync password:", pwError);
     }
+  }
+
+  /**
+   * Create a login plus its profile through the admin-only database function.
+   * Unlike auth.signUp this has no signup rate limit, repairs half-created accounts
+   * ("User already registered"), and keeps working when public signup is switched off.
+   */
+  private async _createAccount(a: {
+    email: string; password: string; displayName?: string; role: UserRole;
+    profile: Record<string, string | undefined>; mustBeNew?: boolean;
+  }): Promise<{ id: string; status: AccountStatus }> {
+    const { data, error } = await supabase.rpc('admin_create_user', {
+      p_email: a.email,
+      p_password: a.password,
+      p_display_name: a.displayName || '',
+      p_role: a.role,
+      p_profile: a.profile,
+      p_must_be_new: a.mustBeNew ?? false
+    });
+    if (!error) return data as { id: string; status: AccountStatus };
+    if (error.code !== 'PGRST202') throw new Error(error.message);
+
+    // security_fix.sql has not been run on this year's database yet: old signup path.
+    const { error: wlError } = await supabase.from('whitelist').upsert([{ email: a.email, role: a.role }]);
+    if (wlError) throw wlError;
+    const { data: authData, error: authError } = await authClient.auth.signUp({
+      email: a.email,
+      password: a.password,
+      options: { data: { display_name: a.displayName, role: a.role } }
+    });
+    if (authError) throw authError;
+    if (!authData.user) throw new Error("User creation failed");
+    const { error: profError } = await supabase.from('profiles').upsert([{
+      id: authData.user.id, email: a.email, display_name: a.displayName, role: a.role, ...a.profile
+    }]);
+    if (profError) throw profError;
+    return { id: authData.user.id, status: 'created' };
   }
 
   /**
@@ -590,33 +643,23 @@ class SupabaseService implements IDataService {
     let newUid: string | null = null;
 
     try {
-      // --- Step 1: Add new email to whitelist ---
-      const { error: wlError } = await supabase.from('whitelist').upsert([{ email: newEmail, role: UserRole.STUDENT }]);
-      if (wlError) throw new Error(`Whitelist update failed: ${wlError.message}`);
-
-      // --- Step 2: Create new auth user ---
-      const { data: authData, error: authError } = await authClient.auth.signUp({
+      // --- Steps 1-3: Create the new login, whitelist entry and profile ---
+      // mustBeNew: the rollback below deletes newUid, so it must never be someone else's account.
+      const account = await this._createAccount({
         email: newEmail,
         password,
-        options: { data: { display_name: oldProfile.displayName, role: UserRole.STUDENT } }
-      });
-      if (authError) throw new Error(`Auth user creation failed: ${authError.message}`);
-      if (!authData.user) throw new Error('New auth user was not created.');
-      newUid = authData.user.id;
-
-      // --- Step 3: Create new profile row ---
-      const { error: profError } = await supabase.from('profiles').insert([{
-        id: newUid,
-        email: newEmail,
-        display_name: oldProfile.displayName,
+        displayName: oldProfile.displayName,
         role: UserRole.STUDENT,
-        branch_id: oldProfile.studentData?.branchId,
-        batch_id: oldProfile.studentData?.batchId,
-        enrollment_id: cleanNewEnrollment,
-        roll_no: oldProfile.studentData?.rollNo,
-        mobile_no: oldProfile.studentData?.mobileNo
-      }]);
-      if (profError) throw new Error(`Profile creation failed: ${profError.message}`);
+        mustBeNew: true,
+        profile: {
+          branch_id: oldProfile.studentData?.branchId,
+          batch_id: oldProfile.studentData?.batchId,
+          enrollment_id: cleanNewEnrollment,
+          roll_no: oldProfile.studentData?.rollNo,
+          mobile_no: oldProfile.studentData?.mobileNo
+        }
+      });
+      newUid = account.id;
 
       // --- Step 4: Migrate attendance records ---
       const { data: attRecs, error: attFetchErr } = await supabase
@@ -795,59 +838,23 @@ class SupabaseService implements IDataService {
       return;
     }
 
-    const { error: wlError } = await supabase.from('whitelist').upsert([{ email, role: UserRole.STUDENT }]);
-    if (wlError) throw wlError;
-
-    const { data: authData, error: authError } = await authClient.auth.signUp({
+    const account = await this._createAccount({
       email,
       password,
-      options: { data: { display_name: data.displayName, role: UserRole.STUDENT } }
-    });
-
-    if (authError) {
-      // Check if user is already in profiles by email
-      const { data: profByEmail } = await supabase
-        .from('profiles')
-        .select('id')
-        .ilike('email', email)
-        .maybeSingle();
-      if (profByEmail) {
-        await supabase.from('profiles').update({
-          display_name: data.displayName,
-          branch_id: data.studentData?.branchId,
-          batch_id: data.studentData?.batchId,
-          enrollment_id: enrollmentId,
-          roll_no: data.studentData?.rollNo,
-          mobile_no: data.studentData?.mobileNo
-        }).eq('id', profByEmail.id);
-        if (data.studentData?.branchId && data.studentData?.batchId) {
-          await this.syncLateStudentAttendance(profByEmail.id, data.studentData.branchId, data.studentData.batchId);
-        }
-        this._invalidate('students_*');
-        return;
-      }
-      throw authError;
-    }
-
-    if (!authData.user) throw new Error("User creation failed");
-
-    const { error: profError } = await supabase.from('profiles').upsert([{
-      id: authData.user.id,
-      email,
-      display_name: data.displayName,
+      displayName: data.displayName,
       role: UserRole.STUDENT,
-      branch_id: data.studentData?.branchId,
-      batch_id: data.studentData?.batchId,
-      enrollment_id: enrollmentId,
-      roll_no: data.studentData?.rollNo,
-      mobile_no: data.studentData?.mobileNo
-    }]);
-
-    if (profError) throw profError;
+      profile: {
+        branch_id: data.studentData?.branchId,
+        batch_id: data.studentData?.batchId,
+        enrollment_id: enrollmentId,
+        roll_no: data.studentData?.rollNo,
+        mobile_no: data.studentData?.mobileNo
+      }
+    });
 
     // Sync attendance for late-added student
     if (data.studentData?.branchId && data.studentData?.batchId) {
-      await this.syncLateStudentAttendance(authData.user.id, data.studentData.branchId, data.studentData.batchId);
+      await this.syncLateStudentAttendance(account.id, data.studentData.branchId, data.studentData.batchId);
     }
 
     this._invalidate('students_*');
@@ -1044,7 +1051,7 @@ class SupabaseService implements IDataService {
       const studentsPayload = students.map(s => {
         const enroll = (s.studentData?.enrollmentId || '').trim().toUpperCase();
         const email = (s.email || `${enroll.toLowerCase()}@acropolis.in`).trim().toLowerCase();
-        const pass = s.studentData?.mobileNo || enroll || 'password123';
+        const pass = s.studentData?.mobileNo || enroll;
         return {
           email,
           displayName: s.displayName,
@@ -1244,210 +1251,49 @@ class SupabaseService implements IDataService {
     });
   }
 
-  async createFaculty(data: Partial<User>, password?: string): Promise<void> {
-    if (!data.email) throw new Error("Email required");
-    const email = data.email.trim().toLowerCase();
-    const pass = password || "password123";
-
-    // 1. Check if profile already exists
-    const { data: existingProf } = await supabase
-      .from('profiles')
-      .select('id, email, display_name, roll_no')
-      .ilike('email', email)
-      .maybeSingle();
-
-    if (existingProf) {
-      await supabase.from('whitelist').upsert([{ email, role: UserRole.FACULTY }]);
-      const { error: upErr } = await supabase.from('profiles').update({
-        display_name: data.displayName || existingProf.display_name,
-        roll_no: data.facultyData?.serialNo || existingProf.roll_no,
-        role: UserRole.FACULTY
-      }).eq('id', existingProf.id);
-
-      if (upErr) throw upErr;
-      this._invalidate('meta_faculty');
-      return;
-    }
-
-    // 2. New faculty registration
-    await supabase.from('whitelist').upsert([{ email, role: UserRole.FACULTY }]);
-    const { data: authData, error } = await authClient.auth.signUp({
+  async createFaculty(data: Partial<User>, password: string): Promise<AccountStatus> {
+    const email = (data.email || '').trim().toLowerCase();
+    if (!email) throw new Error("Email required");
+    const { status } = await this._createAccount({
       email,
-      password: pass,
-      options: { data: { display_name: data.displayName, role: UserRole.FACULTY } }
-    });
-
-    if (error) {
-      if (error.message?.toLowerCase().includes('already registered')) {
-        const { data: prof } = await supabase.from('profiles').select('id').ilike('email', email).maybeSingle();
-        if (prof) {
-          await supabase.from('profiles').update({
-            display_name: data.displayName,
-            roll_no: data.facultyData?.serialNo,
-            role: UserRole.FACULTY
-          }).eq('id', prof.id);
-          this._invalidate('meta_faculty');
-          return;
-        }
-      }
-      throw error;
-    }
-
-    if (!authData?.user) throw new Error("User creation failed");
-
-    const { error: profError } = await supabase.from('profiles').upsert([{
-      id: authData.user.id,
-      email,
-      display_name: data.displayName,
+      password,
+      displayName: data.displayName,
       role: UserRole.FACULTY,
-      roll_no: data.facultyData?.serialNo
-    }]);
-    if (profError) throw profError;
+      profile: { roll_no: data.facultyData?.serialNo }
+    });
     this._invalidate('meta_faculty');
+    return status;
   }
 
-  async importFaculty(facultyList: { data: Partial<User>, password?: string }[]): Promise<{ success: number, failed: number, errors: string[] }> {
-    let success = 0, failed = 0;
-    const errors: string[] = [];
-    const delay = (ms: number) => new Promise(res => setTimeout(res, ms));
-
-    // --------------------------------------------------------------------------
-    // FAST-PATH: PostgreSQL RPC 'admin_bulk_import_faculty'
-    // Bypasses GoTrue /auth/v1/signup rate limit completely.
-    // Can import 50+ faculty in 1-2 seconds with active accounts.
-    // --------------------------------------------------------------------------
-    try {
-      const facultyPayload = facultyList.map(f => {
-        const email = (f.data.email || '').trim().toLowerCase();
-        const pass = f.password || 'password123';
-        return {
-          email,
-          displayName: f.data.displayName,
-          password: pass,
-          serialNo: f.data.facultyData?.serialNo || ''
-        };
-      });
-
-      const { data: rpcRes, error: rpcErr } = await supabase.rpc('admin_bulk_import_faculty', {
-        faculty_data: facultyPayload
-      });
-
-      if (!rpcErr && rpcRes && typeof rpcRes.success === 'number') {
-        this._invalidate('meta_faculty');
-        return {
-          success: rpcRes.success,
-          failed: rpcRes.failed || 0,
-          errors: Array.isArray(rpcRes.errors) ? rpcRes.errors : []
-        };
-      }
-    } catch (rpcEx) {
-      console.warn("Bulk faculty import RPC unavailable, falling back to client-side import:", rpcEx);
-    }
-
-    // --------------------------------------------------------------------------
-    // FALLBACK: Client-side loop
-    // --------------------------------------------------------------------------
-    // Pre-fetch all existing profiles to avoid auth.signUp calls for existing members
-    const { data: existingProfiles } = await supabase
-      .from('profiles')
-      .select('id, email, display_name, roll_no');
-
-    const existingByEmail = new Map<string, any>();
-    (existingProfiles || []).forEach(p => {
-      if (p.email) existingByEmail.set(p.email.toLowerCase().trim(), p);
+  async importFaculty(facultyList: { data: Partial<User>, password: string }[]): Promise<{ success: number, failed: number, errors: string[], created?: string[] }> {
+    const { data, error } = await supabase.rpc('admin_bulk_import_faculty', {
+      faculty_data: facultyList.map(f => ({
+        email: (f.data.email || '').trim().toLowerCase(),
+        displayName: f.data.displayName,
+        password: f.password,
+        serialNo: f.data.facultyData?.serialNo || ''
+      }))
     });
+    if (!error) {
+      this._invalidate('meta_faculty');
+      return data;
+    }
+    if (error.code !== 'PGRST202') throw new Error(error.message);
 
-    for (const fac of facultyList) {
-      const email = (fac.data.email || '').trim().toLowerCase();
-      if (!email) {
-        failed++;
-        errors.push(`Missing email for faculty: ${fac.data.displayName || 'Unknown'}`);
-        continue;
-      }
-
-      const pass = fac.password || "password123";
-      const existing = existingByEmail.get(email);
-      let handled = false;
-      let retries = 3;
-
-      while (retries > 0 && !handled) {
-        try {
-          if (existing) {
-            // Already registered - update profile directly without auth rate limit
-            await supabase.from('whitelist').upsert([{ email, role: UserRole.FACULTY }]);
-            const { error: upErr } = await supabase.from('profiles').update({
-              display_name: fac.data.displayName,
-              roll_no: fac.data.facultyData?.serialNo || existing.roll_no,
-              role: UserRole.FACULTY
-            }).eq('id', existing.id);
-
-            if (upErr) throw upErr;
-            success++;
-            handled = true;
-          } else {
-            // New faculty - create whitelist and auth
-            await supabase.from('whitelist').upsert([{ email, role: UserRole.FACULTY }]);
-            const { data: authData, error: authErr } = await authClient.auth.signUp({
-              email,
-              password: pass,
-              options: { data: { display_name: fac.data.displayName, role: UserRole.FACULTY } }
-            });
-
-            if (authErr) {
-              if (authErr.message?.toLowerCase().includes('already registered')) {
-                const { data: prof } = await supabase.from('profiles').select('id').ilike('email', email).maybeSingle();
-                if (prof) {
-                  await supabase.from('profiles').update({
-                    display_name: fac.data.displayName,
-                    roll_no: fac.data.facultyData?.serialNo,
-                    role: UserRole.FACULTY
-                  }).eq('id', prof.id);
-                  existingByEmail.set(email, prof);
-                  success++;
-                  handled = true;
-                  break;
-                }
-              }
-              throw authErr;
-            }
-
-            if (!authData?.user) throw new Error("User creation failed");
-
-            const { error: profErr } = await supabase.from('profiles').upsert([{
-              id: authData.user.id,
-              email,
-              display_name: fac.data.displayName,
-              role: UserRole.FACULTY,
-              roll_no: fac.data.facultyData?.serialNo
-            }]);
-
-            if (profErr) throw profErr;
-            existingByEmail.set(email, { id: authData.user.id, email });
-            success++;
-            handled = true;
-            await delay(250);
-          }
-        } catch (e: any) {
-          if (e.status === 429 || e.message?.toLowerCase().includes('rate limit') || e.message?.toLowerCase().includes('too many requests')) {
-            retries--;
-            if (retries > 0) {
-              await delay(2500);
-            } else {
-              failed++;
-              errors.push(`${fac.data.displayName || email}: Rate limit exceeded.`);
-              break;
-            }
-          } else {
-            failed++;
-            errors.push(`${fac.data.displayName || email}: ${e.message}`);
-            break;
-          }
-        }
+    // Bulk function not installed on this year's database: add one at a time.
+    const created: string[] = [];
+    const errors: string[] = [];
+    let success = 0;
+    for (const f of facultyList) {
+      try {
+        const status = await this.createFaculty(f.data, f.password);
+        success++;
+        if (status !== 'existing') created.push((f.data.email || '').trim().toLowerCase());
+      } catch (e: any) {
+        errors.push(`${f.data.displayName || f.data.email}: ${e.message}`);
       }
     }
-
-    this._invalidate('meta_faculty');
-    return { success, failed, errors };
+    return { success, failed: errors.length, errors, created };
   }
 
   async updateFaculty(uid: string, data: Partial<User>): Promise<void> {
@@ -2742,13 +2588,14 @@ class MockService implements IDataService {
   }
 
   async getFaculty() { return (this.load('ams_users', SEED_USERS) as User[]).filter(u => u.role === UserRole.FACULTY); }
-  async createFaculty(data: Partial<User>, password?: string) {
+  async createFaculty(data: Partial<User>, password: string): Promise<AccountStatus> {
     const users = this.load('ams_users', SEED_USERS);
-    users.push({ ...data, uid: `fac_${Date.now()}`, role: UserRole.FACULTY, password: password || 'password123', facultyData: { ...data.facultyData } });
+    users.push({ ...data, uid: `fac_${Date.now()}`, role: UserRole.FACULTY, password, facultyData: { ...data.facultyData } });
     this.save('ams_users', users);
+    return 'created';
   }
 
-  async importFaculty(facultyList: { data: Partial<User>, password?: string }[]): Promise<{ success: number, failed: number, errors: string[] }> {
+  async importFaculty(facultyList: { data: Partial<User>, password: string }[]): Promise<{ success: number, failed: number, errors: string[] }> {
     const users = this.load('ams_users', SEED_USERS) as User[];
     const existingEmails = new Set(users.map(u => (u.email || '').toLowerCase()));
     let success = 0, failed = 0; const errors: string[] = [];
@@ -2771,7 +2618,7 @@ class MockService implements IDataService {
           email,
           uid: `fac_${Date.now()}_${success}`,
           role: UserRole.FACULTY,
-          password: fac.password || 'password123',
+          password: fac.password,
           facultyData: { ...fac.data.facultyData }
         } as User);
         existingEmails.add(email);

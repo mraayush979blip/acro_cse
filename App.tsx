@@ -45,6 +45,31 @@ const PageTransition = ({ children, className = "h-full w-full" }: { children: R
   </motion.div>
 );
 
+const DashboardLayout = ({ title, children, user, onLogout, onOpenSettings }: {
+  title: string;
+  children: React.ReactNode;
+  user: User;
+  onLogout: () => void;
+  onOpenSettings: () => void;
+}) => (
+  <PageTransition>
+    <Layout user={user} onLogout={onLogout} onOpenSettings={onOpenSettings} title={title}>
+      <Suspense fallback={
+        <div className="p-12 flex flex-col items-center justify-center min-h-[50vh]">
+          <div className="animate-pulse mb-6 opacity-20">
+            <AcropolisLogo className="h-16 w-16" />
+          </div>
+          <div className="h-1 w-24 bg-slate-50 rounded-full overflow-hidden">
+            <div className="h-full bg-indigo-600/30 animate-progress w-full"></div>
+          </div>
+        </div>
+      }>
+        {children}
+      </Suspense>
+    </Layout>
+  </PageTransition>
+);
+
 const App: React.FC = () => {
   if (!isConfigured) {
     const yearMode = getYearMode();
@@ -253,8 +278,8 @@ const App: React.FC = () => {
       alert("New passwords do not match.");
       return;
     }
-    if (passForm.new.length < 6) {
-      alert("Password must be at least 6 characters.");
+    if (passForm.new.length < 8) {
+      alert("Password must be at least 8 characters.");
       return;
     }
     if (!window.confirm("Are you sure you want to change your password?")) return;
@@ -293,43 +318,18 @@ const App: React.FC = () => {
         <div className="h-1 w-48 bg-slate-100 rounded-full overflow-hidden">
           <div className="h-full bg-indigo-600 animate-progress w-full"></div>
         </div>
-        <style>{`
-          @keyframes progress {
-            0% { transform: translateX(-100%); }
-            100% { transform: translateX(100%); }
-          }
-          .animate-progress {
-            animation: progress 1.5s infinite linear;
-          }
-        `}</style>
       </div>
     );
   }
 
-  // Helper to wrap dashboards with Layout
-  const DashboardLayout = ({ title, children }: { title: string, children: React.ReactNode }) => (
-    <PageTransition>
-      <Layout
-        user={user!}
-        onLogout={handleLogout}
-        onOpenSettings={() => setIsSettingsOpen(true)}
-        title={title}
-      >
-        <Suspense fallback={
-          <div className="p-12 flex flex-col items-center justify-center min-h-[50vh]">
-            <div className="animate-pulse mb-6 opacity-20">
-               <AcropolisLogo className="h-16 w-16" />
-            </div>
-            <div className="h-1 w-24 bg-slate-50 rounded-full overflow-hidden">
-               <div className="h-full bg-indigo-600/30 animate-progress w-full"></div>
-            </div>
-          </div>
-        }>
-          {children}
-        </Suspense>
-      </Layout>
-    </PageTransition>
-  );
+  // Props shared by every dashboard. DashboardLayout itself lives outside App so
+  // its identity is stable: defining it inside App made React unmount and remount
+  // the whole dashboard (and refetch its data) on every route change or App render.
+  const layoutProps = {
+    user: user!,
+    onLogout: handleLogout,
+    onOpenSettings: () => setIsSettingsOpen(true),
+  };
 
   return (
     <ErrorBoundary>
@@ -341,7 +341,7 @@ const App: React.FC = () => {
 
         <Route path="/admin/*" element={
           <ProtectedRoute user={user} allowedRoles={[UserRole.ADMIN]}>
-            <DashboardLayout title="Administrator Portal">
+            <DashboardLayout {...layoutProps} title="Administrator Portal">
               <Routes>
                 <Route path="students/:branchId/:batchId/:studentId" element={<AdminDashboard />} />
                 <Route path="students/:branchId/:batchId" element={<AdminDashboard />} />
@@ -368,7 +368,7 @@ const App: React.FC = () => {
             {sessionStorage.getItem('login_intent') === 'COORDINATOR' ? (
               <Navigate to="/coordinator" replace />
             ) : (
-              <DashboardLayout title="Faculty Dashboard">
+              <DashboardLayout {...layoutProps} title="Faculty Dashboard">
                 <Routes>
                   <Route path="mark/:branchId/:subjectId" element={<FacultyDashboard user={user!} />} />
                   <Route path="mark/:branchId" element={<FacultyDashboard user={user!} />} />
@@ -393,7 +393,7 @@ const App: React.FC = () => {
 
         <Route path="/coordinator/*" element={
           <ProtectedRoute user={user} allowedRoles={[UserRole.FACULTY]}>
-            <DashboardLayout title="Class Coordinator Dashboard">
+            <DashboardLayout {...layoutProps} title="Class Coordinator Dashboard">
               <Routes>
                 <Route path="notifications" element={<NotificationsPage user={user!} />} />
                 <Route path="recycle-bin" element={<RecycleBin branchId="ALL" metaData={{}} user={user!} />} />
@@ -407,7 +407,7 @@ const App: React.FC = () => {
 
         <Route path="/student/*" element={
           <ProtectedRoute user={user} allowedRoles={[UserRole.STUDENT]}>
-            <DashboardLayout title="Student Portal">
+            <DashboardLayout {...layoutProps} title="Student Portal">
               <Routes>
                 <Route path="dashboard" element={<StudentDashboard user={user!} />} />
                 <Route path="notifications" element={<NotificationsPage user={user!} />} />
@@ -421,7 +421,7 @@ const App: React.FC = () => {
 
         <Route path="/developer/*" element={
           <ProtectedRoute user={user} allowedRoles={[UserRole.DEVELOPER]}>
-            <DashboardLayout title="Developer Console">
+            <DashboardLayout {...layoutProps} title="Developer Console">
               <Routes>
                 <Route path="dashboard" element={<DeveloperDashboard user={user!} />} />
                 <Route path="logs" element={<DeveloperDashboard user={user!} />} />
@@ -439,7 +439,7 @@ const App: React.FC = () => {
 
         <Route path="/report-bug" element={
           user ? (
-            <DashboardLayout title="Feedback & Support">
+            <DashboardLayout {...layoutProps} title="Feedback & Support">
               <BugReport />
             </DashboardLayout>
           ) : <Navigate to="/login" replace />
@@ -469,7 +469,7 @@ const App: React.FC = () => {
               type="password"
               value={passForm.new}
               onChange={e => setPassForm({ ...passForm, new: e.target.value })}
-              placeholder="Min 6 characters"
+              placeholder="Min 8 characters"
             />
             <Input
               label="Confirm New Password"

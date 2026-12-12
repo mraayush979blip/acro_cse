@@ -1,4 +1,4 @@
-@import url("https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&display=swap");
+/* Inter font is loaded once via <link> in index.html (a second @import here blocked rendering). */
 @import "tailwindcss";
 
 @layer base {
@@ -46,4 +46,13 @@
 
 .skeleton-bg {
   animation: skeleton-loading 1s linear infinite alternate;
+}
+
+/* Loading bar used by the app loading screen and the dashboard Suspense fallback */
+@keyframes progress {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(100%); }
+}
+.animate-progress {
+  animation: progress 1.5s infinite linear;
 }

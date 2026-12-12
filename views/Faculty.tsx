@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useMemo } from 'react';
-import ExcelJS from 'exceljs';
+import { loadExcelJS } from '../services/excelLoader';
 import { db } from '../services/db';
 import { User, FacultyAssignment, AttendanceRecord, Batch, Subject, Mark, MidSemType, Notification } from '../types';
 import { Button, Card, Modal, Input, Select, ExportProgressModal } from '../components/UI';
@@ -437,7 +437,7 @@ const CoordinatorReport: React.FC<CoordinatorReportProps> = ({ branchId, branchN
          await new Promise(r => setTimeout(r, 50));
 
          // Create Workbook
-         const workbook = new ExcelJS.Workbook();
+         const workbook = new (await loadExcelJS()).Workbook();
          const sheet = workbook.addWorksheet('Attendance Report');
 
          sheet.addRows(csvRows);
@@ -658,7 +658,7 @@ const CoordinatorReport: React.FC<CoordinatorReportProps> = ({ branchId, branchN
                                  const tableData = data.map(row => Object.values(row));
                                  const finalAOA = [...headerAOA, tableHeaders, ...tableData];
 
-                                 const workbook = new ExcelJS.Workbook();
+                                 const workbook = new (await loadExcelJS()).Workbook();
                                  const sheet = workbook.addWorksheet('MST Marks Summary');
 
                                  sheet.addRows(finalAOA);
@@ -2684,7 +2684,7 @@ export const FacultyDashboard: React.FC<FacultyProps> = ({ user, forceCoordinato
       const tableData = data.map(row => Object.values(row));
       const finalAOA = [...headerAOA, tableHeaders, ...tableData];
 
-      const workbook = new ExcelJS.Workbook();
+      const workbook = new (await loadExcelJS()).Workbook();
       const sheet = workbook.addWorksheet('MST Marks');
 
       sheet.addRows(finalAOA);
@@ -3126,7 +3126,7 @@ export const FacultyDashboard: React.FC<FacultyProps> = ({ user, forceCoordinato
          setExportProgress(85);
          setExportStatus('Applying institutional branding...');
          await new Promise(r => setTimeout(r, 500));
-         const workbook = new ExcelJS.Workbook();
+         const workbook = new (await loadExcelJS()).Workbook();
          const sheet = workbook.addWorksheet('Attendance Report');
 
          sheet.addRows(excelRows);

@@ -1,3 +1,4 @@
+-- IMPORTANT: this file contains older, weaker rules. After running it, always run security_fix.sql.
 -- ==============================================================================
 -- ACRO AMS: 4th YEAR COMPLETE DATABASE SETUP SCRIPT
 -- ==============================================================================

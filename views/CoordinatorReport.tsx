@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useMemo } from 'react';
-import ExcelJS from 'exceljs';
+import { loadExcelJS } from '../services/excelLoader';
 import { db } from '../services/db';
 import { User, AttendanceRecord, MidSemType } from '../types';
 import { Input, Select, ExportProgressModal } from '../components/UI';
@@ -267,7 +267,7 @@ export const CoordinatorReport: React.FC<CoordinatorReportProps> = ({ branchId, 
          setStatus('Applying institutional branding...');
          await new Promise(r => setTimeout(r, 50));
 
-         const workbook = new ExcelJS.Workbook();
+         const workbook = new (await loadExcelJS()).Workbook();
          const sheet = workbook.addWorksheet('Attendance Report');
 
          sheet.addRows(csvRows);
